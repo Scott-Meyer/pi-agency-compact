@@ -2,9 +2,14 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
 	appendEra,
+	assembleBranchSummary,
 	assembleCompactionSummary,
+	BRANCH_SUMMARY_PREAMBLE,
+	buildFallbackBranchHandoffPrompt,
 	buildFallbackHandoffPrompt,
+	buildWarmBranchHandoffPrompt,
 	buildWarmHandoffPrompt,
+	clipOneLine,
 	computeCompactionSpan,
 	extractPriorEras,
 	formatEraRange,
@@ -315,6 +320,42 @@ describe("handoff era index and legacy migration", () => {
 			compactedToTurn: 2,
 			partialEndTurn: false,
 		});
+	});
+
+	it("clips long era labels cleanly on word boundaries instead of mid-word", () => {
+		const raw =
+			"Removed Beads from Pi, audited post-compaction session log start-to-stop, verified Gemini 95.4% warm cache hits, and added split-turn era/prompt reporting";
+		const clipped = clipOneLine(raw, 140);
+		assert.ok(clipped.endsWith("…"));
+		assert.ok(clipped.length <= 140);
+		assert.ok(!clipped.endsWith("era/p…"), `Should not cut mid-word, got: ${clipped}`);
+		assert.equal(
+			clipped,
+			"Removed Beads from Pi, audited post-compaction session log start-to-stop, verified Gemini 95.4% warm cache hits, and added split-turn…",
+		);
+	});
+
+	it("builds clean non-hoarding /tree branch summaries and honors replaceInstructions", () => {
+		const warmPrompt = buildWarmBranchHandoffPrompt({ fromTurn: 4, toTurn: 6, customInstructions: "Keep the perf numbers" });
+		assert.ok(warmPrompt.includes("Turns #4–#6"));
+		assert.ok(warmPrompt.includes("Keep the perf numbers"));
+		assert.ok(warmPrompt.includes("Don't dump an exhaustive list"));
+
+		const replacedFallback = buildFallbackBranchHandoffPrompt({
+			conversationText: "User: test",
+			customInstructions: "Custom one-sentence summary only.",
+			replaceInstructions: true,
+		});
+		assert.ok(replacedFallback.includes("Custom one-sentence summary only."));
+		assert.ok(!replacedFallback.includes("Carry forward what actually helps"));
+
+		const assembled = assembleBranchSummary(
+			"Explored SQLite indexing; ruled out FTS5.\n\n<read-files>\nfoo.ts\n</read-files>",
+		);
+		assert.ok(assembled.startsWith(BRANCH_SUMMARY_PREAMBLE));
+		assert.ok(!assembled.includes("<read-files>"));
+		// Idempotent preamble when already present
+		assert.equal(assembleBranchSummary(assembled), assembled);
 	});
 
 	it("rolls up oldest eras once past 12 so the index stays bounded forever", () => {

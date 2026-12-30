@@ -28,7 +28,19 @@ export interface AgencyCompactionDetails {
 	inputTokens?: number;
 }
 
+export interface AgencyBranchSummaryDetails {
+	version: 1;
+	kind: "branch";
+	mode: "warm" | "fallback";
+	fromTurn?: number;
+	toTurn?: number;
+	cacheReadTokens?: number;
+	cacheWriteTokens?: number;
+	inputTokens?: number;
+}
+
 const MAX_INDIVIDUAL_ERAS = 12;
+const MAX_ERA_LABEL_CHARS = 180;
 const EARLIER_BLOCK_RE = /\n*(?:---\n)?<earlier-session>[\s\S]*?<\/earlier-session>/g;
 const TRAILING_ERA_TAG_RE = /(?:^|\n)[ \t]*<era>[ \t]*([^\n]*?)[ \t]*<\/era>[ \t]*$/i;
 const LEADING_ERA_TAG_RE = /^[ \t]*<era>[ \t]*([^\n]*?)[ \t]*<\/era>[ \t]*(?:\n|$)/i;
@@ -37,6 +49,12 @@ export function isAgencyCompactionDetails(value: unknown): value is AgencyCompac
 	if (!value || typeof value !== "object") return false;
 	const v = value as Record<string, unknown>;
 	return v.version === 1 && Array.isArray(v.eras) && typeof v.mode === "string";
+}
+
+export function isAgencyBranchSummaryDetails(value: unknown): value is AgencyBranchSummaryDetails {
+	if (!value || typeof value !== "object") return false;
+	const v = value as Record<string, unknown>;
+	return v.version === 1 && v.kind === "branch" && (v.mode === "warm" || v.mode === "fallback");
 }
 
 /**
@@ -114,8 +132,8 @@ export function parseHandoffOutput(rawText: string, fallbackEraLabel: string): {
 	if (trailingMatch) {
 		const body = trimmed.replace(TRAILING_ERA_TAG_RE, "").trim();
 		const eraLabel = trailingMatch[1]?.trim()
-			? clipOneLine(trailingMatch[1], 140)
-			: clipOneLine(fallbackEraLabel, 140);
+			? clipOneLine(trailingMatch[1], MAX_ERA_LABEL_CHARS)
+			: clipOneLine(fallbackEraLabel, MAX_ERA_LABEL_CHARS);
 		return { body, eraLabel };
 	}
 
@@ -123,14 +141,14 @@ export function parseHandoffOutput(rawText: string, fallbackEraLabel: string): {
 	if (leadingMatch) {
 		const body = trimmed.replace(LEADING_ERA_TAG_RE, "").trim();
 		const eraLabel = leadingMatch[1]?.trim()
-			? clipOneLine(leadingMatch[1], 140)
-			: clipOneLine(fallbackEraLabel, 140);
+			? clipOneLine(leadingMatch[1], MAX_ERA_LABEL_CHARS)
+			: clipOneLine(fallbackEraLabel, MAX_ERA_LABEL_CHARS);
 		return { body, eraLabel };
 	}
 
 	return {
 		body: trimmed,
-		eraLabel: clipOneLine(fallbackEraLabel, 140),
+		eraLabel: clipOneLine(fallbackEraLabel, MAX_ERA_LABEL_CHARS),
 	};
 }
 
@@ -322,6 +340,92 @@ export function buildFallbackHandoffPrompt(ctx: FallbackPromptContext): string {
 	return parts.join("\n\n");
 }
 
+export const BRANCH_SUMMARY_PREAMBLE = `The user explored a different conversation branch before returning here.\nSummary of that exploration:\n\n`;
+
+export const FALLBACK_BRANCH_SYSTEM_PROMPT = `You are writing a concise handoff note summarizing an explored conversation branch for an AI coding assistant returning to an earlier point in the session tree. Output only the summary rather than continuing the conversation.`;
+
+export interface WarmBranchPromptContext {
+	fromTurn?: number;
+	toTurn?: number;
+	customInstructions?: string;
+	replaceInstructions?: boolean;
+}
+
+/**
+ * Warm-prefix branch handoff prompt for `/tree` navigation when leaving the live branch.
+ */
+export function buildWarmBranchHandoffPrompt(ctx: WarmBranchPromptContext): string {
+	const spanNote =
+		ctx.fromTurn !== undefined && ctx.toTurn !== undefined
+			? ctx.fromTurn === ctx.toTurn
+				? `Cover only Turn #${ctx.fromTurn} (the branch being left behind), not the shared history before it.`
+				: `Cover only Turns #${ctx.fromTurn}–#${ctx.toTurn} (the branch being left behind), not the shared history before it.`
+			: `Cover only the branch being left behind, not the shared history before the branch point.`;
+
+	if (ctx.replaceInstructions && ctx.customInstructions?.trim()) {
+		return [
+			`The user is navigating back in the session tree and asked for a summary of the branch being left behind. ${spanNote}`,
+			``,
+			`Tool calls aren't executed during this step — write the summary directly.`,
+			``,
+			ctx.customInstructions.trim(),
+		].join("\n");
+	}
+
+	const focusNote = ctx.customInstructions?.trim()
+		? `\n\nThe user asked to focus on: ${ctx.customInstructions.trim()}`
+		: "";
+
+	return [
+		`The user is navigating back to an earlier point in the session tree (\`/tree\`) and asked for a handoff summary of the branch we're leaving behind.`,
+		``,
+		`${spanNote} Write a concise note your future self on the destination branch will find useful: what was explored or attempted, what was learned or ruled out, any changes made on disk that still exist, key decisions/constraints, and any relevant paths or symbols.`,
+		``,
+		`Don't dump an exhaustive list of every file opened — only mention paths that actually matter for continuing from the destination branch. Tool calls aren't executed during this step, so just write the summary directly.${focusNote}`,
+	].join("\n");
+}
+
+export interface FallbackBranchPromptContext {
+	conversationText: string;
+	customInstructions?: string;
+	replaceInstructions?: boolean;
+}
+
+/**
+ * Clean serialized fallback prompt for `/tree` branch summarization (zero `<read-files>` dumping).
+ */
+export function buildFallbackBranchHandoffPrompt(ctx: FallbackBranchPromptContext): string {
+	const bodyBlock = `<conversation>\n${ctx.conversationText}\n</conversation>`;
+	if (ctx.replaceInstructions && ctx.customInstructions?.trim()) {
+		return `${bodyBlock}\n\n${ctx.customInstructions.trim()}`;
+	}
+
+	const focusNote = ctx.customInstructions?.trim()
+		? `\n\nThe user asked to focus on: ${ctx.customInstructions.trim()}`
+		: "";
+
+	return [
+		bodyBlock,
+		[
+			`Write a concise summary of this explored conversation branch for an assistant returning to an earlier point in the session tree.`,
+			``,
+			`Carry forward what actually helps on the destination branch: what was tried or explored, what was learned or ruled out, any changes made on disk that still exist, key decisions or constraints, and only the file paths or symbols that matter (no exhaustive list of every file read).${focusNote}`,
+		].join("\n"),
+	].join("\n\n");
+}
+
+/**
+ * Assemble a clean branch summary with Pi's standard preamble and zero legacy file lists.
+ */
+export function assembleBranchSummary(body: string): string {
+	let cleaned = stripLegacyFileLists(stripEarlierSessionBlock(body)).trim();
+	if (!cleaned) return `${BRANCH_SUMMARY_PREAMBLE}No summary generated.`;
+	if (cleaned.startsWith(BRANCH_SUMMARY_PREAMBLE.trim())) {
+		return cleaned;
+	}
+	return `${BRANCH_SUMMARY_PREAMBLE}${cleaned}`;
+}
+
 function firstUsefulLine(text: string): string {
 	for (const raw of text.split("\n")) {
 		const line = raw
@@ -336,7 +440,13 @@ function firstUsefulLine(text: string): string {
 	return "";
 }
 
-function clipOneLine(text: string, maxChars: number): string {
+export function clipOneLine(text: string, maxChars: number): string {
 	const single = text.replace(/\s+/g, " ").trim();
-	return single.length > maxChars ? `${single.slice(0, maxChars - 1)}…` : single;
+	if (single.length <= maxChars) return single;
+	const hard = single.slice(0, maxChars - 1);
+	// Prefer trimming cleanly at a word boundary rather than slicing mid-word.
+	const lastSpace = hard.lastIndexOf(" ");
+	const minBreak = Math.floor(maxChars * 0.6);
+	const base = (lastSpace >= minBreak ? hard.slice(0, lastSpace) : hard).replace(/[\s,;:\-/]+$/, "");
+	return `${base || hard.trimEnd()}…`;
 }

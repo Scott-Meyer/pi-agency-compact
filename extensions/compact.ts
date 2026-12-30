@@ -13,6 +13,7 @@
 import { contentText, StringEnum, uuidv7, type Message } from "@earendil-works/pi-ai";
 import {
 	convertToLlm,
+	prepareBranchEntries,
 	serializeConversation,
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -21,21 +22,28 @@ import {
 import { Type } from "typebox";
 import {
 	appendEra,
+	assembleBranchSummary,
 	assembleCompactionSummary,
+	buildFallbackBranchHandoffPrompt,
 	buildFallbackHandoffPrompt,
+	buildWarmBranchHandoffPrompt,
 	buildWarmHandoffPrompt,
 	computeCompactionSpan,
 	deriveFallbackEraLabel,
 	extractPriorEras,
+	FALLBACK_BRANCH_SYSTEM_PROMPT,
 	FALLBACK_SYSTEM_PROMPT,
 	formatEraRange,
+	isAgencyBranchSummaryDetails,
 	isAgencyCompactionDetails,
 	parseHandoffOutput,
+	type AgencyBranchSummaryDetails,
 	type AgencyCompactionDetails,
 	type CompactionMode,
 	type EraRecord,
 } from "./handoff.ts";
 import {
+	findTurnNumberForEntry,
 	indexBranch,
 	inspectActiveContext,
 	listTouchedFiles,
@@ -123,6 +131,26 @@ export default function agencyCompactExtension(pi: ExtensionAPI) {
 		};
 	});
 
+	const buildWarmLlmMessages = (ctx: ExtensionContext): Message[] => {
+		const projection = ctx.sessionManager.buildSessionProjection();
+		const projMessages = projection.messages;
+		let warmSourceMessages = projMessages;
+
+		if (
+			lastObservedContext &&
+			lastObservedContext.sessionId === ctx.sessionManager.getSessionId() &&
+			projMessages.length >= lastObservedContext.projectionLength &&
+			(lastObservedContext.projectionLength === 0 ||
+				messageTimestamp(projMessages[lastObservedContext.projectionLength - 1]) ===
+					lastObservedContext.lastProjectionTimestamp)
+		) {
+			const trailing = projMessages.slice(lastObservedContext.projectionLength);
+			warmSourceMessages = [...lastObservedContext.messages, ...trailing];
+		}
+
+		return convertToLlm(warmSourceMessages);
+	};
+
 	// -------------------------------------------------------------------------
 	// Auto-compaction & /compact (the common case)
 	// -------------------------------------------------------------------------
@@ -169,23 +197,7 @@ export default function agencyCompactExtension(pi: ExtensionAPI) {
 
 		if (canTryWarm) {
 			try {
-				const projection = ctx.sessionManager.buildSessionProjection();
-				const projMessages = projection.messages;
-				let warmSourceMessages = projMessages;
-
-				if (
-					lastObservedContext &&
-					lastObservedContext.sessionId === ctx.sessionManager.getSessionId() &&
-					projMessages.length >= lastObservedContext.projectionLength &&
-					(lastObservedContext.projectionLength === 0 ||
-						messageTimestamp(projMessages[lastObservedContext.projectionLength - 1]) ===
-							lastObservedContext.lastProjectionTimestamp)
-				) {
-					const trailing = projMessages.slice(lastObservedContext.projectionLength);
-					warmSourceMessages = [...lastObservedContext.messages, ...trailing];
-				}
-
-				const llmMessages = convertToLlm(warmSourceMessages);
+				const llmMessages = buildWarmLlmMessages(ctx);
 				if (llmMessages.length > 0 && llmMessages[0].role === "system") {
 					const promptText = buildWarmHandoffPrompt({
 						compactedFromTurn,
@@ -359,6 +371,207 @@ export default function agencyCompactExtension(pi: ExtensionAPI) {
 			`Compacted (${details.mode}${cacheNote}): ${formatTok(event.compactionEntry.tokensBefore)} → ~${formatTok(summaryTok)} summary`,
 			"info",
 		);
+	});
+
+	// -------------------------------------------------------------------------
+	// `/tree` branch summarization (same warm-prefix, non-hoarding approach)
+	// -------------------------------------------------------------------------
+	pi.on("session_before_tree", async (event, ctx) => {
+		const { preparation, signal } = event;
+		if (!preparation.userWantsSummary || preparation.entriesToSummarize.length === 0) return;
+		if (signal.aborted) return;
+
+		const model = ctx.model;
+		if (!model) return;
+
+		// Identify the turn span of the abandoned branch so warm-prefix summarization
+		// stays focused on only the branch being left behind.
+		const rawBranch = (
+			preparation.oldLeafId
+				? ctx.sessionManager.getBranch(preparation.oldLeafId)
+				: ctx.sessionManager.getBranch()
+		) as unknown as BranchEntry[];
+		const index = indexBranch(rawBranch);
+		let branchFromTurn: number | undefined;
+		let branchToTurn: number | undefined;
+		for (const entry of preparation.entriesToSummarize) {
+			const tn = findTurnNumberForEntry(index, entry.id);
+			if (tn === undefined) continue;
+			if (branchFromTurn === undefined || tn < branchFromTurn) branchFromTurn = tn;
+			if (branchToTurn === undefined || tn > branchToTurn) branchToTurn = tn;
+		}
+
+		const maxTokens = Math.min(MAX_SUMMARY_OUTPUT_TOKENS, model.maxTokens || MAX_SUMMARY_OUTPUT_TOKENS);
+		const thinkingLevel = pi.getThinkingLevel();
+		const reasoning = model.reasoning && thinkingLevel && thinkingLevel !== "off" ? thinkingLevel : undefined;
+
+		let mode: "warm" | "fallback" = "warm";
+		let rawOutput = "";
+		let usage: Awaited<ReturnType<ReturnType<typeof ctx.modelRegistry.streamSimple>["result"]>>["usage"] | undefined;
+		let warmSucceeded = false;
+
+		const currentUsage = ctx.getContextUsage();
+		const currentTokens = currentUsage?.tokens ?? index.activeTokensEstimated;
+		const isLeavingCurrentLeaf =
+			!preparation.oldLeafId || ctx.sessionManager.getLeafId() === preparation.oldLeafId;
+		const canTryWarm =
+			isLeavingCurrentLeaf &&
+			model.contextWindow > 0 &&
+			currentTokens < model.contextWindow - WARM_HEADROOM_TOKENS;
+
+		if (canTryWarm) {
+			try {
+				const llmMessages = buildWarmLlmMessages(ctx);
+				if (llmMessages.length > 0 && llmMessages[0].role === "system") {
+					const promptText = buildWarmBranchHandoffPrompt({
+						fromTurn: branchFromTurn,
+						toTurn: branchToTurn,
+						customInstructions: preparation.customInstructions,
+						replaceInstructions: preparation.replaceInstructions,
+					});
+
+					const warmMessages: Message[] = [
+						...llmMessages,
+						{
+							role: "user",
+							content: [{ type: "text", text: promptText }],
+							timestamp: Date.now(),
+						},
+					];
+
+					const response = await ctx.modelRegistry
+						.streamSimple(
+							model,
+							{ messages: warmMessages },
+							{
+								signal,
+								sessionId: ctx.sessionManager.getSessionId(),
+								maxTokens,
+								...(reasoning ? { reasoning } : {}),
+							},
+						)
+						.result();
+
+					if (signal.aborted || response.stopReason === "aborted") {
+						return { cancel: true };
+					}
+
+					const hasToolCall = response.content.some((b) => b.type === "toolCall");
+					const text = contentText(response.content).trim();
+					if (
+						response.stopReason !== "error" &&
+						response.stopReason !== "length" &&
+						!hasToolCall &&
+						text.length > 0
+					) {
+						rawOutput = text;
+						usage = response.usage;
+						warmSucceeded = true;
+						mode = "warm";
+					}
+				}
+			} catch {
+				if (signal.aborted) return { cancel: true };
+				// Fall through to clean serialized branch summary.
+			}
+		}
+
+		if (!warmSucceeded) {
+			mode = "fallback";
+			const contextWindow = model.contextWindow || 128_000;
+			const tokenBudget = Math.max(8_192, contextWindow - 16_384);
+			const { messages } = prepareBranchEntries(preparation.entriesToSummarize, tokenBudget);
+			if (messages.length === 0) {
+				return {
+					summary: {
+						summary: assembleBranchSummary("No conversation content to summarize on the explored branch."),
+						details: { version: 1, kind: "branch", mode: "fallback" } satisfies AgencyBranchSummaryDetails,
+					},
+				};
+			}
+
+			const conversationText = serializeConversation(convertToLlm(messages));
+			const promptText = buildFallbackBranchHandoffPrompt({
+				conversationText,
+				customInstructions: preparation.customInstructions,
+				replaceInstructions: preparation.replaceInstructions,
+			});
+
+			try {
+				const response = await ctx.modelRegistry
+					.streamSimple(
+						model,
+						{
+							systemPrompt: FALLBACK_BRANCH_SYSTEM_PROMPT,
+							messages: [
+								{
+									role: "user",
+									content: [{ type: "text", text: promptText }],
+									timestamp: Date.now(),
+								},
+							],
+						},
+						{
+							signal,
+							sessionId: uuidv7(),
+							cacheRetention: "none",
+							maxTokens,
+							...(reasoning ? { reasoning } : {}),
+						},
+					)
+					.result();
+
+				if (signal.aborted || response.stopReason === "aborted") {
+					return { cancel: true };
+				}
+				if (response.stopReason === "error" || response.stopReason === "length") {
+					return;
+				}
+				const text = contentText(response.content).trim();
+				if (!text) return;
+				rawOutput = text;
+				usage = response.usage;
+			} catch {
+				if (signal.aborted) return { cancel: true };
+				return;
+			}
+		}
+
+		const summary = assembleBranchSummary(rawOutput);
+		const details: AgencyBranchSummaryDetails = {
+			version: 1,
+			kind: "branch",
+			mode,
+			fromTurn: branchFromTurn,
+			toTurn: branchToTurn,
+			cacheReadTokens: usage?.cacheRead,
+			cacheWriteTokens: usage?.cacheWrite,
+			inputTokens: usage?.input,
+		};
+
+		return {
+			summary: {
+				summary,
+				details,
+				usage,
+			},
+		};
+	});
+
+	pi.on("session_tree", (event, ctx) => {
+		clearObservedContext();
+		if (!ctx.hasUI || !event.summaryEntry) return;
+		const details = event.summaryEntry.details;
+		if (!isAgencyBranchSummaryDetails(details)) return;
+
+		const totalIn =
+			(details.cacheReadTokens ?? 0) + (details.cacheWriteTokens ?? 0) + (details.inputTokens ?? 0);
+		const cacheNote =
+			details.mode === "warm" && totalIn > 0
+				? `, ${Math.round(((details.cacheReadTokens ?? 0) / totalIn) * 100)}% cache read`
+				: "";
+		const summaryTok = Math.ceil(event.summaryEntry.summary.length / 4);
+		ctx.ui.notify(`Branch summary (${details.mode}${cacheNote}): ~${formatTok(summaryTok)}`, "info");
 	});
 
 	// -------------------------------------------------------------------------
