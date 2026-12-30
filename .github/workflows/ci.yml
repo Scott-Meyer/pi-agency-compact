@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Test
+        run: npm test
+
+      - name: Verify runtime files are packaged
+        run: |
+          node --input-type=module <<'NODE'
+          import { execFileSync } from "node:child_process";
+          import assert from "node:assert/strict";
+          const raw = execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { encoding: "utf8" });
+          const parsed = JSON.parse(raw);
+          const pkg = Array.isArray(parsed) ? parsed[0] : parsed.files ? parsed : Object.values(parsed)[0];
+          const files = new Set(pkg.files.map((f) => f.path));
+          for (const required of [
+            "package.json",
+            "README.md",
+            "LICENSE",
+            "CHANGELOG.md",
+            "extensions/compact.ts",
+            "extensions/handoff.ts",
+            "extensions/history.ts",
+          ]) {
+            assert.ok(files.has(required), `Missing required packaged file: ${required}`);
+          }
+          console.log(`Verified ${files.size} packaged file(s): ${[...files].join(", ")}`);
+          NODE
