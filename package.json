@@ -1,0 +1,43 @@
+{
+  "name": "@scottmeyer/pi-agency-compact",
+  "version": "0.1.0",
+  "description": "Compaction and working-memory capabilities for Pi that belong to the agent: cache-warmed living handoffs without unbounded file-list hoarding, session recall, and active context tools.",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "compaction",
+    "context",
+    "memory",
+    "recall",
+    "agent"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Scott-Meyer/pi-agency-compact.git"
+  },
+  "files": [
+    "extensions",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/compact.ts"
+    ]
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
