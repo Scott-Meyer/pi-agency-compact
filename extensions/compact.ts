@@ -24,9 +24,11 @@ import {
 	assembleCompactionSummary,
 	buildFallbackHandoffPrompt,
 	buildWarmHandoffPrompt,
+	computeCompactionSpan,
 	deriveFallbackEraLabel,
 	extractPriorEras,
 	FALLBACK_SYSTEM_PROMPT,
+	formatEraRange,
 	isAgencyCompactionDetails,
 	parseHandoffOutput,
 	type AgencyCompactionDetails,
@@ -34,7 +36,6 @@ import {
 	type EraRecord,
 } from "./handoff.ts";
 import {
-	findTurnNumberForEntry,
 	indexBranch,
 	inspectActiveContext,
 	listTouchedFiles,
@@ -134,17 +135,22 @@ export default function agencyCompactExtension(pi: ExtensionAPI) {
 
 		const rawEntries = branchEntries as unknown as BranchEntry[];
 		const index = indexBranch(rawEntries);
-		const keptFromTurn = findTurnNumberForEntry(index, preparation.firstKeptEntryId);
 		const lastTurn = index.turns.length;
 
-		// Determine the turn span being compacted in this pass.
-		const priorEras = extractPriorEras(index.latestCompaction, keptFromTurn ?? Math.max(1, lastTurn));
-		const prevEndTurn = priorEras.length > 0 ? priorEras[priorEras.length - 1].toTurn : 0;
-		const compactedFromTurn = Math.min(Math.max(1, prevEndTurn + 1), Math.max(1, lastTurn));
+		// Determine the turn span being compacted in this pass (handling mid-turn splits honestly).
+		const provisionalSpan = computeCompactionSpan(index, [], preparation.firstKeptEntryId);
+		const priorEras = extractPriorEras(
+			index.latestCompaction,
+			provisionalSpan.keptFromTurn ?? Math.max(1, lastTurn),
+		);
+		const span = computeCompactionSpan(index, priorEras, preparation.firstKeptEntryId);
+		const isSplitTurn = Boolean(span.isSplitTurn || preparation.isSplitTurn);
+		const { keptFromTurn, compactedFromTurn } = span;
 		const compactedToTurn =
-			keptFromTurn !== undefined
-				? Math.max(compactedFromTurn, keptFromTurn - 1)
-				: Math.max(compactedFromTurn, lastTurn);
+			isSplitTurn && keptFromTurn !== undefined
+				? Math.max(compactedFromTurn, keptFromTurn)
+				: span.compactedToTurn;
+		const partialEndTurn = isSplitTurn && keptFromTurn !== undefined;
 
 		const maxTokens = Math.min(MAX_SUMMARY_OUTPUT_TOKENS, model.maxTokens || MAX_SUMMARY_OUTPUT_TOKENS);
 		const thinkingLevel = pi.getThinkingLevel();
@@ -185,6 +191,7 @@ export default function agencyCompactExtension(pi: ExtensionAPI) {
 						compactedFromTurn,
 						compactedToTurn,
 						keptFromTurn,
+						isSplitTurn,
 						customInstructions,
 						hasActivePreviousSummary: Boolean(preparation.previousSummary),
 					});
@@ -255,6 +262,7 @@ export default function agencyCompactExtension(pi: ExtensionAPI) {
 				compactedFromTurn,
 				compactedToTurn,
 				keptFromTurn,
+				isSplitTurn,
 				customInstructions,
 			});
 
@@ -304,6 +312,7 @@ export default function agencyCompactExtension(pi: ExtensionAPI) {
 		const era: EraRecord = {
 			fromTurn: compactedFromTurn,
 			toTurn: compactedToTurn,
+			...(partialEndTurn ? { partialEndTurn: true } : {}),
 			summary: eraLabel,
 			mode,
 			timestamp: now,
@@ -368,16 +377,13 @@ export default function agencyCompactExtension(pi: ExtensionAPI) {
 			const rawEntries = ctx.sessionManager.getBranch() as unknown as BranchEntry[];
 			const index = indexBranch(rawEntries);
 			const firstKeptEntryId = pendingCompaction.firstKeptEntryId ?? event.messageEntryId;
-			const keptTurn = pendingCompaction.firstKeptTurnNumber ?? findTurnNumberForEntry(index, firstKeptEntryId);
 			const lastTurn = index.turns.length;
 
+			const provisional = computeCompactionSpan(index, [], firstKeptEntryId);
+			const keptTurn = pendingCompaction.firstKeptTurnNumber ?? provisional.keptFromTurn;
 			const priorEras = extractPriorEras(index.latestCompaction, keptTurn ?? Math.max(1, lastTurn));
-			const prevEndTurn = priorEras.length > 0 ? priorEras[priorEras.length - 1].toTurn : 0;
-			const compactedFromTurn = Math.min(Math.max(1, prevEndTurn + 1), Math.max(1, lastTurn));
-			const compactedToTurn =
-				keptTurn !== undefined
-					? Math.max(compactedFromTurn, keptTurn - 1)
-					: Math.max(compactedFromTurn, lastTurn);
+			const span = computeCompactionSpan(index, priorEras, firstKeptEntryId);
+			const { compactedFromTurn, compactedToTurn, partialEndTurn } = span;
 
 			const fallbackLabel = deriveFallbackEraLabel(index, compactedFromTurn, compactedToTurn, pendingCompaction.summary);
 			const { body, eraLabel } = parseHandoffOutput(
@@ -387,6 +393,7 @@ export default function agencyCompactExtension(pi: ExtensionAPI) {
 			const era: EraRecord = {
 				fromTurn: compactedFromTurn,
 				toTurn: compactedToTurn,
+				...(partialEndTurn ? { partialEndTurn: true } : {}),
 				summary: pendingCompaction.eraLabel?.trim() || eraLabel,
 				mode: "self",
 				timestamp: new Date().toISOString(),
@@ -579,18 +586,32 @@ export default function agencyCompactExtension(pi: ExtensionAPI) {
 			const lines: string[] = [
 				`Session history: ${index.turns.length} turn(s), ${index.compactions.length} compaction(s).`,
 			];
-			if (index.compactedTurnRange) {
-				lines.push(`Compacted turns: #${index.compactedTurnRange.from}–#${index.compactedTurnRange.to}`);
+			if (index.compactedTurnRange || index.splitTurnNumber !== undefined) {
+				const parts: string[] = [];
+				if (index.compactedTurnRange) {
+					parts.push(`#${index.compactedTurnRange.from}–#${index.compactedTurnRange.to}`);
+				}
+				if (index.splitTurnNumber !== undefined) {
+					parts.push(
+						index.compactedTurnRange
+							? `(plus early part of #${index.splitTurnNumber})`
+							: `early part of #${index.splitTurnNumber}`,
+					);
+				}
+				lines.push(`Compacted turns: ${parts.join(" ")}`);
 			}
 			if (index.activeTurnRange) {
-				lines.push(`Active context turns: #${index.activeTurnRange.from}–#${index.activeTurnRange.to}`);
+				const fromLabel =
+					index.splitTurnNumber === index.activeTurnRange.from
+						? `#${index.activeTurnRange.from} (partial)`
+						: `#${index.activeTurnRange.from}`;
+				lines.push(`Active context turns: ${fromLabel}–#${index.activeTurnRange.to}`);
 			}
 			const eras = extractPriorEras(index.latestCompaction, index.turns.length + 1);
 			if (eras.length > 0) {
 				lines.push("\nCompacted eras:");
 				for (const era of eras) {
-					const r = era.fromTurn === era.toTurn ? `Turn ${era.fromTurn}` : `Turns ${era.fromTurn}–${era.toTurn}`;
-					lines.push(`- ${r} (${era.mode}): ${era.summary}`);
+					lines.push(`- ${formatEraRange(era)} (${era.mode}): ${era.summary}`);
 				}
 			} else {
 				lines.push("\nNo compactions yet — all turns are currently in active context.");
@@ -792,8 +813,7 @@ export default function agencyCompactExtension(pi: ExtensionAPI) {
 				}
 				const lines = ["Compacted session eras:"];
 				for (const era of eras) {
-					const r = era.fromTurn === era.toTurn ? `Turn ${era.fromTurn}` : `Turns ${era.fromTurn}–${era.toTurn}`;
-					lines.push(`- ${r} [${era.mode}]: ${era.summary}`);
+					lines.push(`- ${formatEraRange(era)} [${era.mode}]: ${era.summary}`);
 				}
 				ctx.ui.notify(lines.join("\n"), "info");
 				return;
@@ -829,10 +849,20 @@ function formatInspectionReport(report: ReturnType<typeof inspectActiveContext>)
 
 	const rangeBits: string[] = [`${report.totalTurns} total turns`];
 	if (report.activeTurnRange) {
-		rangeBits.push(`active #${report.activeTurnRange.from}–#${report.activeTurnRange.to}`);
+		const fromLabel =
+			report.splitTurnNumber === report.activeTurnRange.from
+				? `#${report.activeTurnRange.from} (partial)`
+				: `#${report.activeTurnRange.from}`;
+		rangeBits.push(`active ${fromLabel}–#${report.activeTurnRange.to}`);
 	}
-	if (report.compactedTurnRange) {
-		rangeBits.push(`compacted #${report.compactedTurnRange.from}–#${report.compactedTurnRange.to}`);
+	if (report.compactedTurnRange || report.splitTurnNumber !== undefined) {
+		if (report.compactedTurnRange && report.splitTurnNumber !== undefined) {
+			rangeBits.push(`compacted #${report.compactedTurnRange.from}–#${report.compactedTurnRange.to} (+part of #${report.splitTurnNumber})`);
+		} else if (report.compactedTurnRange) {
+			rangeBits.push(`compacted #${report.compactedTurnRange.from}–#${report.compactedTurnRange.to}`);
+		} else {
+			rangeBits.push(`compacted part of #${report.splitTurnNumber}`);
+		}
 	}
 	if (report.activeEditCount > 0) {
 		rangeBits.push(`${report.activeEditCount} active context_edit(s)`);

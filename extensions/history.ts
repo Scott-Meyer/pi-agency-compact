@@ -120,10 +120,12 @@ export interface BranchIndex {
 	turns: IndexedTurn[];
 	entriesById: Map<string, IndexedEntry>;
 	entryTurnById: Map<string, number>;
+	entryBranchIndexById: Map<string, number>;
 	compactions: IndexedCompaction[];
 	latestCompaction?: IndexedCompaction;
 	activeTurnRange: { from: number; to: number } | null;
 	compactedTurnRange: { from: number; to: number } | null;
+	splitTurnNumber?: number;
 	activeEditCount: number;
 	activeTokensEstimated: number;
 }
@@ -204,6 +206,7 @@ export interface ContextInspection {
 	compactedTurns: number;
 	activeTurnRange: { from: number; to: number } | null;
 	compactedTurnRange: { from: number; to: number } | null;
+	splitTurnNumber?: number;
 	activeEditCount: number;
 	compactionCount: number;
 	latestCompaction?: IndexedCompaction;
@@ -403,6 +406,7 @@ export function indexBranch(entries: readonly BranchEntry[]): BranchIndex {
 	const turns: IndexedTurn[] = [];
 	const entriesById = new Map<string, IndexedEntry>();
 	const entryTurnById = new Map<string, number>();
+	const entryBranchIndexById = new Map<string, number>();
 	const pendingEntryIds: string[] = [];
 	const compactions: IndexedCompaction[] = [];
 
@@ -427,6 +431,7 @@ export function indexBranch(entries: readonly BranchEntry[]): BranchIndex {
 
 	for (let i = 0; i < entries.length; i++) {
 		const entry = entries[i];
+		entryBranchIndexById.set(entry.id, i);
 
 		if (entry.type === "compaction") {
 			const summary = entry.summary ?? "";
@@ -592,10 +597,14 @@ export function indexBranch(entries: readonly BranchEntry[]): BranchIndex {
 	let activeTo = -1;
 	let compactedFrom = Infinity;
 	let compactedTo = -1;
+	let splitTurnNumber: number | undefined;
 	for (const turn of turns) {
 		if (turn.inActiveContext) {
 			if (turn.number < activeFrom) activeFrom = turn.number;
 			if (turn.number > activeTo) activeTo = turn.number;
+		}
+		if (turn.compacted && turn.inActiveContext) {
+			splitTurnNumber = turn.number;
 		}
 		if (turn.compacted && !turn.inActiveContext) {
 			if (turn.number < compactedFrom) compactedFrom = turn.number;
@@ -607,10 +616,12 @@ export function indexBranch(entries: readonly BranchEntry[]): BranchIndex {
 		turns,
 		entriesById,
 		entryTurnById,
+		entryBranchIndexById,
 		compactions,
 		latestCompaction: compactions.length > 0 ? compactions[compactions.length - 1] : undefined,
 		activeTurnRange: activeTo >= 0 ? { from: activeFrom, to: activeTo } : null,
 		compactedTurnRange: compactedTo >= 0 ? { from: compactedFrom, to: compactedTo } : null,
+		splitTurnNumber,
 		activeEditCount: activeEdits.size,
 		activeTokensEstimated,
 	};
@@ -623,6 +634,26 @@ export function findTurnNumberForEntry(index: BranchIndex, entryId: string): num
 	const direct = index.entriesById.get(entryId);
 	if (direct) return direct.turnNumber;
 	return index.entryTurnById.get(entryId);
+}
+
+/**
+ * Inspect where a `firstKeptEntryId` cut falls relative to turn boundaries.
+ * `isSplitTurn` is true when part of `keptFromTurn` sits before `firstKeptEntryId`
+ * and part of it stays verbatim at/after `firstKeptEntryId`.
+ */
+export function analyzeCutPoint(
+	index: BranchIndex,
+	firstKeptEntryId: string | undefined,
+): { keptFromTurn?: number; isSplitTurn: boolean } {
+	if (!firstKeptEntryId) return { isSplitTurn: false };
+	const keptFromTurn = findTurnNumberForEntry(index, firstKeptEntryId);
+	if (keptFromTurn === undefined) return { isSplitTurn: false };
+	const cutBranchIndex = index.entryBranchIndexById.get(firstKeptEntryId);
+	const turn = index.turns.find((t) => t.number === keptFromTurn);
+	const isSplitTurn = Boolean(
+		cutBranchIndex !== undefined && turn && turn.entries.length > 0 && turn.entries[0].branchIndex < cutBranchIndex,
+	);
+	return { keptFromTurn, isSplitTurn };
 }
 
 /**
@@ -918,6 +949,7 @@ export function inspectActiveContext(
 		compactedTurns,
 		activeTurnRange: index.activeTurnRange,
 		compactedTurnRange: index.compactedTurnRange,
+		splitTurnNumber: index.splitTurnNumber,
 		activeEditCount: index.activeEditCount,
 		compactionCount: index.compactions.length,
 		latestCompaction: index.latestCompaction,

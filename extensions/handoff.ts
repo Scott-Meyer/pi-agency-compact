@@ -3,13 +3,14 @@
  *
  * No Pi runtime imports.
  */
-import type { BranchIndex, IndexedCompaction } from "./history.ts";
+import { analyzeCutPoint, type BranchIndex, type IndexedCompaction } from "./history.ts";
 
 export type CompactionMode = "warm" | "fallback" | "self";
 
 export interface EraRecord {
 	fromTurn: number;
 	toTurn: number;
+	partialEndTurn?: boolean;
 	summary: string;
 	mode: CompactionMode;
 	timestamp: string;
@@ -145,14 +146,61 @@ export function deriveFallbackEraLabel(index: BranchIndex, fromTurn: number, toT
 }
 
 /**
+ * Compute the compacted turn span and split-turn state for a compaction cut point.
+ */
+export function computeCompactionSpan(
+	index: BranchIndex,
+	priorEras: readonly EraRecord[],
+	firstKeptEntryId: string | undefined,
+): {
+	keptFromTurn?: number;
+	isSplitTurn: boolean;
+	compactedFromTurn: number;
+	compactedToTurn: number;
+	partialEndTurn: boolean;
+} {
+	const lastTurn = Math.max(1, index.turns.length);
+	const { keptFromTurn, isSplitTurn } = analyzeCutPoint(index, firstKeptEntryId);
+	const prevEra = priorEras.length > 0 ? priorEras[priorEras.length - 1] : undefined;
+	const rawStart = prevEra ? (prevEra.partialEndTurn ? prevEra.toTurn : prevEra.toTurn + 1) : 1;
+	const compactedFromTurn = Math.min(Math.max(1, rawStart), lastTurn);
+
+	let compactedToTurn: number;
+	let partialEndTurn = false;
+	if (keptFromTurn !== undefined) {
+		if (isSplitTurn) {
+			compactedToTurn = Math.max(compactedFromTurn, keptFromTurn);
+			partialEndTurn = true;
+		} else {
+			compactedToTurn = Math.max(compactedFromTurn, keptFromTurn - 1);
+		}
+	} else {
+		compactedToTurn = Math.max(compactedFromTurn, lastTurn);
+	}
+
+	return {
+		keptFromTurn,
+		isSplitTurn,
+		compactedFromTurn,
+		compactedToTurn,
+		partialEndTurn,
+	};
+}
+
+/**
+ * Format an era's turn range consistently across `<earlier-session>`, `recall`, and `/context`.
+ */
+export function formatEraRange(era: Pick<EraRecord, "fromTurn" | "toTurn" | "partialEndTurn">): string {
+	const base = era.fromTurn === era.toTurn ? `Turn ${era.fromTurn}` : `Turns ${era.fromTurn}–${era.toTurn}`;
+	return era.partialEndTurn ? `${base} (partial)` : base;
+}
+
+/**
  * Format the compact `<earlier-session>` index footer appended to every compaction summary.
  */
 export function formatEarlierSessionBlock(eras: readonly EraRecord[]): string {
 	if (eras.length === 0) return "";
-	const lines = eras.map((e) => {
-		const range = e.fromTurn === e.toTurn ? `Turn ${e.fromTurn}` : `Turns ${e.fromTurn}–${e.toTurn}`;
-		return `- ${range}: ${e.summary}`;
-	});
+	const lines = eras.map((e) => `- ${formatEraRange(e)}: ${e.summary}`);
 	return (
 		`\n\n---\n<earlier-session>\n` +
 		`Compacted history from this session (raw turns and touched files stay searchable and readable verbatim via \`recall\`):\n` +
@@ -173,8 +221,16 @@ export interface WarmPromptContext {
 	compactedFromTurn: number;
 	compactedToTurn: number;
 	keptFromTurn?: number;
+	isSplitTurn?: boolean;
 	customInstructions?: string;
 	hasActivePreviousSummary: boolean;
+}
+
+function formatPromptSpan(fromTurn: number, toTurn: number, isSplitTurn?: boolean): string {
+	if (fromTurn === toTurn) {
+		return isSplitTurn ? `the early part of Turn #${toTurn}` : `Turn #${toTurn}`;
+	}
+	return isSplitTurn ? `Turns #${fromTurn}–#${toTurn} (through the early part of Turn #${toTurn})` : `Turns #${fromTurn}–#${toTurn}`;
 }
 
 /**
@@ -182,10 +238,16 @@ export interface WarmPromptContext {
  * Written in plain human-to-colleague style: context and whys, not rigid rules.
  */
 export function buildWarmHandoffPrompt(ctx: WarmPromptContext): string {
-	const keptNote =
-		ctx.keptFromTurn !== undefined
-			? `Turns from #${ctx.keptFromTurn} onward stay verbatim right after your handoff, so your future self will already see those directly; this handoff covers turns ${ctx.compactedFromTurn}–${ctx.compactedToTurn} and how they connect to where we are now.`
-			: `This handoff replaces turns ${ctx.compactedFromTurn}–${ctx.compactedToTurn} in active context.`;
+	const spanLabel = formatPromptSpan(ctx.compactedFromTurn, ctx.compactedToTurn, ctx.isSplitTurn);
+
+	let keptNote: string;
+	if (ctx.keptFromTurn !== undefined && ctx.isSplitTurn) {
+		keptNote = `The later part of Turn #${ctx.keptFromTurn} and any subsequent turns stay verbatim right after your handoff, so your future self will already see those directly; this handoff covers ${spanLabel} and how it leads into the kept continuation.`;
+	} else if (ctx.keptFromTurn !== undefined) {
+		keptNote = `Turns from #${ctx.keptFromTurn} onward stay verbatim right after your handoff, so your future self will already see those directly; this handoff covers ${spanLabel} and how it connects to where we are now.`;
+	} else {
+		keptNote = `This handoff replaces ${spanLabel} in active context.`;
+	}
 
 	const livingNote = ctx.hasActivePreviousSummary
 		? `An earlier handoff is already in context; writing a fresh handoff for where things stand now lets finished or superseded threads compress away instead of accumulating.`
@@ -202,7 +264,7 @@ export function buildWarmHandoffPrompt(ctx: WarmPromptContext): string {
 		``,
 		`Nothing in this session is lost when context compacts: every earlier turn, tool output, and touched file stays in the session log and can be searched or read back verbatim anytime with \`recall\`. Because earlier history stays reachable on demand, you only need to carry forward what actively shapes decisions from here — what we're working toward and why (verbatim user wording or reasoning when nuance matters), current state, decisions and constraints still in play, gotchas, next steps, and any paths or symbols that matter right now.`,
 		``,
-		`Tool calls aren't executed during this handoff step, so just write the note directly. If you add a one-line \`<era>...</era>\` at the end, it becomes the label for turns ${ctx.compactedFromTurn}–${ctx.compactedToTurn} in the compact session map.${focusNote}`,
+		`Tool calls aren't executed during this handoff step, so just write the note directly. If you add a one-line \`<era>...</era>\` at the end, it becomes the compact session-map label specifically for ${spanLabel} (so summarize what happened in ${spanLabel} rather than the kept turns right after).${focusNote}`,
 	].join("\n");
 }
 
@@ -212,6 +274,7 @@ export interface FallbackPromptContext {
 	compactedFromTurn: number;
 	compactedToTurn: number;
 	keptFromTurn?: number;
+	isSplitTurn?: boolean;
 	customInstructions?: string;
 }
 
@@ -232,10 +295,15 @@ export function buildFallbackHandoffPrompt(ctx: FallbackPromptContext): string {
 		parts.push(`<previous-handoff>\n${cleanedPrev}\n</previous-handoff>`);
 	}
 
-	const keptNote =
-		ctx.keptFromTurn !== undefined
-			? `Messages from Turn #${ctx.keptFromTurn} onward stay verbatim right after this handoff, so this covers turns ${ctx.compactedFromTurn}–${ctx.compactedToTurn} and how they lead into the kept turns.`
-			: `This handoff replaces turns ${ctx.compactedFromTurn}–${ctx.compactedToTurn} in active context.`;
+	const spanLabel = formatPromptSpan(ctx.compactedFromTurn, ctx.compactedToTurn, ctx.isSplitTurn);
+	let keptNote: string;
+	if (ctx.keptFromTurn !== undefined && ctx.isSplitTurn) {
+		keptNote = `The later part of Turn #${ctx.keptFromTurn} and subsequent turns stay verbatim right after this handoff, so this covers ${spanLabel} and how it leads into the kept continuation.`;
+	} else if (ctx.keptFromTurn !== undefined) {
+		keptNote = `Messages from Turn #${ctx.keptFromTurn} onward stay verbatim right after this handoff, so this covers ${spanLabel} and how it leads into the kept turns.`;
+	} else {
+		keptNote = `This handoff replaces ${spanLabel} in active context.`;
+	}
 
 	const focusNote = ctx.customInstructions?.trim()
 		? `\n\nThe user asked to focus on: ${ctx.customInstructions.trim()}`
@@ -247,7 +315,7 @@ export function buildFallbackHandoffPrompt(ctx: FallbackPromptContext): string {
 			``,
 			`Earlier turns, tool outputs, and touched files stay in the session log and remain searchable and readable verbatim via \`recall\`. Because nothing is lost, finished or superseded work can compress away rather than accumulating — carry forward what actively shapes the work now: what the user is after and why (preserving exact wording when nuance matters), current state, decisions and constraints still in play, gotchas, next steps, and paths or symbols relevant right now.`,
 			``,
-			`If you include a one-line \`<era>...</era>\` at the end, it becomes the label for this stretch in the compact session map.${focusNote}`,
+			`If you include a one-line \`<era>...</era>\` at the end, it becomes the session-map label specifically for ${spanLabel}.${focusNote}`,
 		].join("\n"),
 	);
 

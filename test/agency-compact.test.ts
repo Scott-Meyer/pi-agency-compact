@@ -4,12 +4,16 @@ import {
 	appendEra,
 	assembleCompactionSummary,
 	buildFallbackHandoffPrompt,
+	buildWarmHandoffPrompt,
+	computeCompactionSpan,
 	extractPriorEras,
+	formatEraRange,
 	parseHandoffOutput,
 	type AgencyCompactionDetails,
 	type EraRecord,
 } from "../extensions/handoff.ts";
 import {
+	analyzeCutPoint,
 	findTurnNumberForEntry,
 	indexBranch,
 	inspectActiveContext,
@@ -257,6 +261,60 @@ describe("handoff era index and legacy migration", () => {
 		const noTag = parseHandoffOutput("Discussed `<era>` tag handling in detail.", "fallback label");
 		assert.equal(noTag.body, "Discussed `<era>` tag handling in detail.");
 		assert.equal(noTag.eraLabel, "fallback label");
+	});
+
+	it("reports mid-turn split cuts honestly and advances subsequent eras without skipping the rest of the split turn", () => {
+		const branch: BranchEntry[] = [
+			{ type: "message", id: "u1", message: { role: "user", content: "Turn 1" } },
+			{ type: "message", id: "a1", message: { role: "assistant", content: [{ type: "text", text: "Reply 1" }] } },
+			{ type: "message", id: "u2", message: { role: "user", content: "Long turn 2" } },
+			{ type: "message", id: "a2_early", message: { role: "assistant", content: [{ type: "text", text: "Early step" }] } },
+			{ type: "custom", id: "c_mid", customType: "threadroom.participation.v1" },
+			{ type: "message", id: "a2_late", message: { role: "assistant", content: [{ type: "text", text: "Late step" }] } },
+			{ type: "compaction", id: "cmp1", firstKeptEntryId: "c_mid", summary: "Handoff 1", fromHook: true },
+			{ type: "message", id: "u3", message: { role: "user", content: "Turn 3" } },
+			{ type: "message", id: "a3", message: { role: "assistant", content: [{ type: "text", text: "Reply 3" }] } },
+		];
+		const index = indexBranch(branch);
+		assert.equal(index.splitTurnNumber, 2);
+		assert.deepEqual(index.compactedTurnRange, { from: 1, to: 1 });
+		assert.deepEqual(index.activeTurnRange, { from: 2, to: 3 });
+
+		const cut = analyzeCutPoint(index, "c_mid");
+		assert.deepEqual(cut, { keptFromTurn: 2, isSplitTurn: true });
+
+		const span1 = computeCompactionSpan(index, [], "c_mid");
+		assert.deepEqual(span1, {
+			keptFromTurn: 2,
+			isSplitTurn: true,
+			compactedFromTurn: 1,
+			compactedToTurn: 2,
+			partialEndTurn: true,
+		});
+		assert.equal(formatEraRange({ fromTurn: 1, toTurn: 2, partialEndTurn: true }), "Turns 1–2 (partial)");
+
+		const prompt = buildWarmHandoffPrompt({
+			compactedFromTurn: 2,
+			compactedToTurn: 2,
+			keptFromTurn: 2,
+			isSplitTurn: true,
+			hasActivePreviousSummary: true,
+		});
+		assert.ok(prompt.includes("early part of Turn #2"));
+		assert.ok(prompt.includes("rather than the kept turns right after"));
+
+		// Next compaction cutting cleanly at Turn 3 should start at Turn 2 (to cover the kept remainder of Turn 2).
+		const priorEras: EraRecord[] = [
+			{ fromTurn: 1, toTurn: 2, partialEndTurn: true, summary: "Part 1", mode: "warm", timestamp: "2026-12-30T10:00:00Z" },
+		];
+		const span2 = computeCompactionSpan(index, priorEras, "u3");
+		assert.deepEqual(span2, {
+			keptFromTurn: 3,
+			isSplitTurn: false,
+			compactedFromTurn: 2,
+			compactedToTurn: 2,
+			partialEndTurn: false,
+		});
 	});
 
 	it("rolls up oldest eras once past 12 so the index stays bounded forever", () => {
