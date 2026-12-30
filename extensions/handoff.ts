@@ -29,7 +29,8 @@ export interface AgencyCompactionDetails {
 
 const MAX_INDIVIDUAL_ERAS = 12;
 const EARLIER_BLOCK_RE = /\n*(?:---\n)?<earlier-session>[\s\S]*?<\/earlier-session>/g;
-const ERA_TAG_RE = /<era>\s*([\s\S]*?)\s*<\/era>/i;
+const TRAILING_ERA_TAG_RE = /(?:^|\n)[ \t]*<era>[ \t]*([^\n]*?)[ \t]*<\/era>[ \t]*$/i;
+const LEADING_ERA_TAG_RE = /^[ \t]*<era>[ \t]*([^\n]*?)[ \t]*<\/era>[ \t]*(?:\n|$)/i;
 
 export function isAgencyCompactionDetails(value: unknown): value is AgencyCompactionDetails {
 	if (!value || typeof value !== "object") return false;
@@ -103,13 +104,33 @@ export function appendEra(priorEras: readonly EraRecord[], nextEra: EraRecord): 
 }
 
 /**
- * Parse an optional `<era>...</era>` one-liner out of model output.
+ * Parse an optional standalone `<era>...</era>` one-liner from the end (or start) of model output.
+ * Anchored to its own line so inline mentions like `` `<era>` `` inside prose never truncate the summary.
  */
 export function parseHandoffOutput(rawText: string, fallbackEraLabel: string): { body: string; eraLabel: string } {
-	const match = rawText.match(ERA_TAG_RE);
-	const body = rawText.replace(ERA_TAG_RE, "").trim();
-	const eraLabel = match?.[1] ? clipOneLine(match[1], 140) : clipOneLine(fallbackEraLabel, 140);
-	return { body, eraLabel };
+	const trimmed = rawText.trim();
+	const trailingMatch = trimmed.match(TRAILING_ERA_TAG_RE);
+	if (trailingMatch) {
+		const body = trimmed.replace(TRAILING_ERA_TAG_RE, "").trim();
+		const eraLabel = trailingMatch[1]?.trim()
+			? clipOneLine(trailingMatch[1], 140)
+			: clipOneLine(fallbackEraLabel, 140);
+		return { body, eraLabel };
+	}
+
+	const leadingMatch = trimmed.match(LEADING_ERA_TAG_RE);
+	if (leadingMatch) {
+		const body = trimmed.replace(LEADING_ERA_TAG_RE, "").trim();
+		const eraLabel = leadingMatch[1]?.trim()
+			? clipOneLine(leadingMatch[1], 140)
+			: clipOneLine(fallbackEraLabel, 140);
+		return { body, eraLabel };
+	}
+
+	return {
+		body: trimmed,
+		eraLabel: clipOneLine(fallbackEraLabel, 140),
+	};
 }
 
 /**
@@ -235,7 +256,11 @@ export function buildFallbackHandoffPrompt(ctx: FallbackPromptContext): string {
 
 function firstUsefulLine(text: string): string {
 	for (const raw of text.split("\n")) {
-		const line = raw.replace(/^#+\s*/, "").replace(/^[-*]\s*/, "").trim();
+		const line = raw
+			.replace(/^#+\s*/, "")
+			.replace(/^[-*•]\s+/, "")
+			.replace(/^[*_]+|[*_]+$/g, "")
+			.trim();
 		if (!line) continue;
 		if (/^(goal|summary|handoff|current state|context|overview)$/i.test(line)) continue;
 		return line;

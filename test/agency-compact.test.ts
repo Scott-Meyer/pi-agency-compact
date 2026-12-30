@@ -10,6 +10,7 @@ import {
 	type EraRecord,
 } from "../extensions/handoff.ts";
 import {
+	findTurnNumberForEntry,
 	indexBranch,
 	inspectActiveContext,
 	listTouchedFiles,
@@ -184,6 +185,18 @@ describe("pair-safe context_edit and cut-point validation", () => {
 		assert.equal(valid.ok, true);
 		if (valid.ok) assert.equal(valid.entryId, "u3");
 	});
+
+	it("resolves non-message custom entries (like firstKeptEntryId) to the turn at or after them", () => {
+		const branch: BranchEntry[] = [
+			{ type: "message", id: "u1", message: { role: "user", content: "Turn 1" } },
+			{ type: "message", id: "a1", message: { role: "assistant", content: [{ type: "text", text: "Reply 1" }] } },
+			{ type: "custom", id: "c_between", customType: "threadroom.participation.v1" },
+			{ type: "message", id: "u2", message: { role: "user", content: "Turn 2" } },
+			{ type: "message", id: "a2", message: { role: "assistant", content: [{ type: "text", text: "Reply 2" }] } },
+		];
+		const index = indexBranch(branch);
+		assert.equal(findTurnNumberForEntry(index, "c_between"), 2);
+	});
 });
 
 describe("handoff era index and legacy migration", () => {
@@ -217,6 +230,33 @@ describe("handoff era index and legacy migration", () => {
 		});
 		assert.ok(!fallbackPrompt.includes("<read-files>"));
 		assert.ok(!fallbackPrompt.includes("<earlier-session>"));
+	});
+
+	it("extracts trailing <era> without letting inline `<era>` mentions in prose truncate the body", () => {
+		const raw = [
+			"## Summary",
+			"- `extensions/handoff.ts` — pure warm-prefix prompts, `<era>` parser, and bounded era map.",
+			"- `extensions/compact.ts` — thin Pi wiring.",
+			"",
+			"<era>Built pi-agency-compact with warm self-handoff</era>",
+		].join("\n");
+		const parsed = parseHandoffOutput(raw, "fallback");
+		assert.ok(parsed.body.includes("`<era>` parser"));
+		assert.ok(parsed.body.includes("thin Pi wiring."));
+		assert.equal(parsed.eraLabel, "Built pi-agency-compact with warm self-handoff");
+
+		// Also handles `<era>` mentioned inside the trailing `<era>...</era>` label itself.
+		const nestedEraMention = parseHandoffOutput(
+			"Body discussing `<era>` tags.\n\n<era>Session note about `<era>` tag handling</era>",
+			"fallback",
+		);
+		assert.equal(nestedEraMention.body, "Body discussing `<era>` tags.");
+		assert.equal(nestedEraMention.eraLabel, "Session note about `<era>` tag handling");
+
+		// Also handles body mentioning `<era>` with no trailing tag at all.
+		const noTag = parseHandoffOutput("Discussed `<era>` tag handling in detail.", "fallback label");
+		assert.equal(noTag.body, "Discussed `<era>` tag handling in detail.");
+		assert.equal(noTag.eraLabel, "fallback label");
 	});
 
 	it("rolls up oldest eras once past 12 so the index stays bounded forever", () => {

@@ -68,18 +68,59 @@ interface PendingVoluntaryCompaction {
 	firstKeptTurnNumber?: number;
 }
 
+interface ObservedProviderContext {
+	sessionId: string;
+	messages: Parameters<typeof convertToLlm>[0];
+	projectionLength: number;
+	lastProjectionTimestamp?: number;
+}
+
+function messageTimestamp(msg: unknown): number | undefined {
+	if (!msg || typeof msg !== "object") return undefined;
+	const ts = (msg as { timestamp?: unknown }).timestamp;
+	return typeof ts === "number" ? ts : undefined;
+}
+
 export default function agencyCompactExtension(pi: ExtensionAPI) {
 	let pendingEdits: SessionBoundaryDraft[] = [];
 	let pendingCompaction: PendingVoluntaryCompaction | undefined;
+	let lastObservedContext: ObservedProviderContext | undefined;
 
 	function clearPending() {
 		pendingEdits = [];
 		pendingCompaction = undefined;
 	}
 
-	pi.on("session_start", () => clearPending());
-	pi.on("session_shutdown", () => clearPending());
+	function clearObservedContext() {
+		lastObservedContext = undefined;
+	}
+
+	pi.on("session_start", () => {
+		clearPending();
+		clearObservedContext();
+	});
+	pi.on("session_shutdown", () => {
+		clearPending();
+		clearObservedContext();
+	});
+	pi.on("session_before_switch", () => clearObservedContext());
+	pi.on("session_tree", () => clearObservedContext());
 	pi.on("agent_end", () => clearPending());
+
+	// Capture the exact post-`context` transcript (including system messages, tool
+	// declarations, and messages injected/filtered by other extensions like beads or docs)
+	// so warm-prefix compaction sends a byte-identical prefix and hits the live prompt cache.
+	pi.on("context_with_system", (event, ctx) => {
+		const projection = ctx.sessionManager.buildSessionProjection();
+		const projMessages = projection.messages;
+		lastObservedContext = {
+			sessionId: ctx.sessionManager.getSessionId(),
+			messages: event.messages.slice(),
+			projectionLength: projMessages.length,
+			lastProjectionTimestamp:
+				projMessages.length > 0 ? messageTimestamp(projMessages[projMessages.length - 1]) : undefined,
+		};
+	});
 
 	// -------------------------------------------------------------------------
 	// Auto-compaction & /compact (the common case)
@@ -123,7 +164,22 @@ export default function agencyCompactExtension(pi: ExtensionAPI) {
 		if (canTryWarm) {
 			try {
 				const projection = ctx.sessionManager.buildSessionProjection();
-				const llmMessages = convertToLlm(projection.messages);
+				const projMessages = projection.messages;
+				let warmSourceMessages = projMessages;
+
+				if (
+					lastObservedContext &&
+					lastObservedContext.sessionId === ctx.sessionManager.getSessionId() &&
+					projMessages.length >= lastObservedContext.projectionLength &&
+					(lastObservedContext.projectionLength === 0 ||
+						messageTimestamp(projMessages[lastObservedContext.projectionLength - 1]) ===
+							lastObservedContext.lastProjectionTimestamp)
+				) {
+					const trailing = projMessages.slice(lastObservedContext.projectionLength);
+					warmSourceMessages = [...lastObservedContext.messages, ...trailing];
+				}
+
+				const llmMessages = convertToLlm(warmSourceMessages);
 				if (llmMessages.length > 0 && llmMessages[0].role === "system") {
 					const promptText = buildWarmHandoffPrompt({
 						compactedFromTurn,
@@ -278,6 +334,7 @@ export default function agencyCompactExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_compact", (event, ctx) => {
+		clearObservedContext();
 		if (!ctx.hasUI) return;
 		const details = event.compactionEntry.details;
 		if (!isAgencyCompactionDetails(details)) return;

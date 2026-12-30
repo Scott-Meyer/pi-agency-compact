@@ -119,6 +119,7 @@ export interface IndexedCompaction {
 export interface BranchIndex {
 	turns: IndexedTurn[];
 	entriesById: Map<string, IndexedEntry>;
+	entryTurnById: Map<string, number>;
 	compactions: IndexedCompaction[];
 	latestCompaction?: IndexedCompaction;
 	activeTurnRange: { from: number; to: number } | null;
@@ -401,6 +402,8 @@ export function indexBranch(entries: readonly BranchEntry[]): BranchIndex {
 	const { activeIds, latestCompactionIndex, activeEdits } = computeActiveRange(entries);
 	const turns: IndexedTurn[] = [];
 	const entriesById = new Map<string, IndexedEntry>();
+	const entryTurnById = new Map<string, number>();
+	const pendingEntryIds: string[] = [];
 	const compactions: IndexedCompaction[] = [];
 
 	let currentTurn: IndexedTurn | null = null;
@@ -444,6 +447,7 @@ export function indexBranch(entries: readonly BranchEntry[]): BranchIndex {
 			if (i === latestCompactionIndex) {
 				activeTokensEstimated += summaryTokens;
 			}
+			pendingEntryIds.push(entry.id);
 			continue;
 		}
 
@@ -452,6 +456,7 @@ export function indexBranch(entries: readonly BranchEntry[]): BranchIndex {
 			entry.type !== "custom_message" &&
 			entry.type !== "branch_summary"
 		) {
+			pendingEntryIds.push(entry.id);
 			continue;
 		}
 
@@ -466,8 +471,14 @@ export function indexBranch(entries: readonly BranchEntry[]): BranchIndex {
 
 		if (entry.type === "message") {
 			const msg = entry.message;
-			if (!msg || msg.role === "system") continue;
-			if (msg.role === "bashExecution" && msg.excludeFromContext) continue;
+			if (!msg || msg.role === "system") {
+				pendingEntryIds.push(entry.id);
+				continue;
+			}
+			if (msg.role === "bashExecution" && msg.excludeFromContext) {
+				pendingEntryIds.push(entry.id);
+				continue;
+			}
 			role = msg.role;
 			if (role === "bashExecution") {
 				const cmd = msg.command ?? "";
@@ -561,7 +572,20 @@ export function indexBranch(entries: readonly BranchEntry[]): BranchIndex {
 		if (!turn.preview) turn.preview = oneLinePreview(rawText);
 
 		entriesById.set(entry.id, indexed);
+		entryTurnById.set(entry.id, turn.number);
+		if (pendingEntryIds.length > 0) {
+			for (const pendingId of pendingEntryIds) {
+				entryTurnById.set(pendingId, turn.number);
+			}
+			pendingEntryIds.length = 0;
+		}
 		if (inActiveContext) activeTokensEstimated += activeTokens;
+	}
+
+	if (pendingEntryIds.length > 0 && currentTurn) {
+		for (const pendingId of pendingEntryIds) {
+			entryTurnById.set(pendingId, currentTurn.number);
+		}
 	}
 
 	let activeFrom = Infinity;
@@ -582,6 +606,7 @@ export function indexBranch(entries: readonly BranchEntry[]): BranchIndex {
 	return {
 		turns,
 		entriesById,
+		entryTurnById,
 		compactions,
 		latestCompaction: compactions.length > 0 ? compactions[compactions.length - 1] : undefined,
 		activeTurnRange: activeTo >= 0 ? { from: activeFrom, to: activeTo } : null,
@@ -597,7 +622,7 @@ export function indexBranch(entries: readonly BranchEntry[]): BranchIndex {
 export function findTurnNumberForEntry(index: BranchIndex, entryId: string): number | undefined {
 	const direct = index.entriesById.get(entryId);
 	if (direct) return direct.turnNumber;
-	return undefined;
+	return index.entryTurnById.get(entryId);
 }
 
 /**
